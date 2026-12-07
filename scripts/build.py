@@ -9,10 +9,12 @@ and Inter (scripts/glyphs.json), so the SVGs need no font at view time. Every
 image is written in a light and a dark variant; the README picks one with
 <picture>, which follows the viewer's GitHub theme.
 """
+import base64
 import datetime
 import html
 import json
 import os
+import random
 import re
 import sys
 import urllib.parse
@@ -25,11 +27,17 @@ GLYPHS = json.loads((ROOT / "scripts" / "glyphs.json").read_text(encoding="utf-8
 CONFIG = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 
 W = 864
-THEMES = {  # greys only
-    "light": {"ink": "#111111", "muted": "#767676", "line": "#e6e6e6", "faint": "#d2d2d2", "ring": "#cfcfcf",
-              "base": "#f4f4f4", "glow": ["#dcdcdc", "#ffffff", "#e4e4e4"]},
-    "dark": {"ink": "#f2f2f2", "muted": "#8c8c8c", "line": "#2a2a2a", "faint": "#3d3d3d", "ring": "#383838",
-             "base": "#131313", "glow": ["#303030", "#050505", "#262626"]},
+# Palette from shubhjadiya.pages.dev (Work: the violet cutting mat on the desk at night).
+LIME = "#7bf583"
+THEMES = {  # quiet text colours that follow GitHub's theme; the lilac lives in the language bar
+    "light": {"ink": "#1a1320", "muted": "#6f6878", "line": "#e4dfea", "dot": "#2f9e44",
+              "pill": "#faf8fc", "pill_edge": "#e2dce8", "button": "#5b2785", "button_ink": "#fbfbfb",
+              "tape": "#22102f", "tape_ink": "#f6e8ff",
+              "bars": ["#3d1b5c", "#6d2d93", "#9a5fd0", "#c7a6ea", "#e6d8f2"]},
+    "dark": {"ink": "#efeaf5", "muted": "#8f879c", "line": "#2b2633", "dot": LIME,
+             "pill": "#16131c", "pill_edge": "#2f2a38", "button": "#fbfbfb", "button_ink": "#5b2785",
+             "tape": "#2f1547", "tape_ink": "#f6e8ff",
+             "bars": ["#efcdff", "#d28eff", "#a368d4", "#6d3fa8", "#46307a"]},
 }
 
 # Dependency name -> stack item, in display priority order.
@@ -203,8 +211,9 @@ class Canvas:
     def line(self, y):
         self.add(f'<rect x="0" y="{y}" width="{self.w}" height="1" fill="{self.t["line"]}"/>')
 
-    def text(self, x, y, size, string, fill, face="sans", anchor="start", spacing=0):
-        """Draws `string` with its baseline at y and returns its width. `spacing` is tracking in em/1000."""
+    def text(self, x, y, size, string, fill, face="sans", anchor="start", spacing=0, bold=0, attrs=""):
+        """Draws `string` with its baseline at y and returns its width. `spacing` is tracking in em/1000;
+        `bold` thickens the outlines by stroking them (in em/1000)."""
         width = text_w(string, size, face, spacing)
         x = x - width / 2 if anchor == "middle" else x - width if anchor == "end" else x
         uses, pen = [], 0
@@ -217,11 +226,29 @@ class Canvas:
                 self.defs[gid] = f'<path id="{gid}" d="{d}"/>'
                 uses.append(f'<use href="#{gid}" x="{pen}"/>')
             pen += advance + spacing
-        self.add(f'<g fill="{fill}" transform="translate({x:.1f} {y}) scale({size / 1000:.4f})">{"".join(uses)}</g>')
+        stroke = f' stroke="{fill}" stroke-width="{bold}" stroke-linejoin="round"' if bold else ""
+        self.add(f'<g fill="{fill}"{stroke}{attrs} transform="translate({x:.1f} {y}) '
+                 f'scale({size / 1000:.4f})">{"".join(uses)}</g>')
         return width
 
-    def label(self, x, y, string, anchor="start"):
-        return self.text(x, y, 11.5, string.upper(), self.t["muted"], spacing=140, anchor=anchor)
+    def tape(self, x, y, string, size=13, bg=None, ink=None, angle=-1.5):
+        """A strip of label-maker tape with `string` on it, top-left at (x, y). Returns its width."""
+        bg, ink = bg or self.t["tape"], ink or self.t["tape_ink"]
+        pad, h = size * 0.8, size * 1.75
+        w = text_w(string, size, spacing=20) + 2 * pad
+        self.add(f'<g transform="rotate({angle} {x + w / 2:.1f} {y + h / 2:.1f})">'
+                 f'<rect x="{x + 1:.1f}" y="{y + 2:.1f}" width="{w:.1f}" height="{h:.1f}" rx="1.5" fill="#0a0414" opacity=".45"/>'
+                 f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="1.5" fill="{bg}"/>'
+                 f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="1" fill="#ffffff" opacity=".12"/>')
+        self.text(x + pad, y + h * 0.69, size, string, ink, spacing=20, bold=8)
+        self.add("</g>")
+        return w
+
+    def caption(self, x, y, string):
+        """A quiet lowercase section caption followed by a small green dot, as on the Work page."""
+        w = self.text(x, y, 13, string.lower(), self.t["muted"], spacing=60)
+        self.add(f'<circle cx="{x + w + 9:.1f}" cy="{y - 4.5}" r="3" fill="{self.t["dot"]}"/>')
+        return w
 
     def render(self):
         return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{self.w}" height="{self.h}" '
@@ -247,107 +274,190 @@ def wrap(words, size, width, face="sans", joiner=" "):
     return lines + [line] if line else lines
 
 
-def grey(a, b, t):
-    """A grey between hex colours a and b."""
-    x, y = int(a[1:3], 16), int(b[1:3], 16)
-    return "#" + f"{round(x + (y - x) * t):02x}" * 3
+def shade(t, i, n):
+    """Colour of the i-th of n language segments; the most used is the strongest."""
+    bars = t["bars"]
+    return bars[round(i * (len(bars) - 1) / max(1, n - 1))] if n > 1 else bars[0]
 
 
 def header(d, theme):
-    h = 300
+    """The real desk from the Work page (scripts/desk.webp, a looping recording of shubhjadiya.pages.dev/work),
+    with the nameplate and the bio on label tapes lying in the lamp's light, and dust drifting through it."""
+    h = 360
     c = Canvas(h, f'{d["name"]}. {d["bio"]}', theme)
-    t = c.t
-    c.defs["clip"] = f'<clipPath id="clip"><rect width="{W}" height="{h}" rx="28"/></clipPath>'
-    c.defs["blur"] = ('<filter id="blur" x="-50%" y="-50%" width="200%" height="200%">'
-                      '<feGaussianBlur stdDeviation="70"/></filter>')
-    c.add(f'<g clip-path="url(#clip)"><rect width="{W}" height="{h}" fill="{t["base"]}"/><g filter="url(#blur)">')
-    # three soft pools of grey, drifting slowly
-    pools = [(620, 40, 200), (840, 290, 190), (400, 320, 170)]
-    drifts = [(-70, 40), (-50, -60), (80, -30)]
-    for colour, (cx, cy, r), (dx, dy), dur in zip(t["glow"], pools, drifts, (26, 32, 38)):
-        c.add(f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="{colour}"><animateTransform attributeName="transform" '
-              f'type="translate" values="0 0;{dx} {dy};0 0" dur="{dur}s" repeatCount="indefinite" '
-              'calcMode="spline" keyTimes="0;0.5;1" keySplines=".45 0 .55 1;.45 0 .55 1"/></circle>')
-    c.add("</g>")
-    # orbits: hairline rings with a point travelling round two of them
-    ox, oy = 694, 168
-    for i, r in enumerate((52, 96, 140, 184)):
-        c.add(f'<circle cx="{ox}" cy="{oy}" r="{r}" fill="none" stroke="{t["ring"]}" stroke-width="1"/>')
-        if i % 2 == 0:
-            c.add(f'<circle cx="{ox + r}" cy="{oy}" r="{3.5 - i / 2}" fill="{t["ink"]}"><animateTransform '
-                  f'attributeName="transform" type="rotate" from="{40 + i * 80} {ox} {oy}" '
-                  f'to="{400 + i * 80} {ox} {oy}" dur="{36 + i * 22}s" repeatCount="indefinite"/></circle>')
-    c.add(f'<circle cx="{ox}" cy="{oy}" r="2" fill="{t["ink"]}"/></g>')
+    rng = random.Random(333)
+    photo = base64.b64encode((ROOT / "scripts" / "desk.webp").read_bytes()).decode()
+    c.defs["clip"] = f'<clipPath id="clip"><rect width="{W}" height="{h}" rx="20"/></clipPath>'
+    c.defs["pool"] = ('<radialGradient id="pool" cx=".5" cy=".5" r=".5">'
+                      '<stop offset="0" stop-color="#f6ecff" stop-opacity=".16"/>'
+                      '<stop offset="1" stop-color="#f6ecff" stop-opacity="0"/></radialGradient>')
 
-    x = 56
+    c.add(f'<g clip-path="url(#clip)">'
+          f'<image href="data:image/webp;base64,{photo}" width="{W}" height="{h}" preserveAspectRatio="xMidYMid slice"/>')
+
+    # the lamp light breathes a little
+    c.add('<ellipse cx="350" cy="205" rx="190" ry="62" fill="url(#pool)">'
+          '<animate attributeName="opacity" values="1;.35;1;.8;1;1" keyTimes="0;.06;.12;.5;.56;1" dur="7s" '
+          'repeatCount="indefinite"/></ellipse>')
+
+    # nameplate on the desk beside the lamp, then the bio on tapes below it, as on every project
+    plate = d["name"].lower()
+    lines = wrap(d["bio"].rstrip(".").lower().split(), 10, 172)[:3]
+    c.add('<g transform="rotate(-3 330 210)">')
+    pw = text_w(plate, 14, spacing=20) + 2 * 14 * .8
+    c.tape(330 - pw / 2, 162, plate, 14, bg="#1c1626", ink="#f3ecfa", angle=0)
+    for i, line in enumerate(lines):
+        last = i == len(lines) - 1
+        text = " ".join(line)
+        tw = text_w(text, 10, spacing=20) + 2 * 10 * .8
+        c.tape(330 - tw / 2 - 6 + i * 3, 189 + i * 18, text, 10,
+               bg="#c4925e" if last else "#1c1626", ink="#241205" if last else "#efe6f7", angle=-1 + i)
+    c.add("</g>")
+
+    # dust drifting down the lamp's beam
+    for i in range(22):
+        t = rng.uniform(0, 1)
+        sx = 368 + rng.uniform(-40, 40) + (rng.uniform(-90, 90)) * t
+        sy = 118 + 110 * t
+        o = rng.uniform(.3, .8)
+        c.add(f'<circle cx="{sx:.1f}" cy="{sy:.1f}" r="{rng.uniform(.5, 1.1):.2f}" fill="#fff6ea" opacity="{o:.2f}">'
+              f'<animateTransform attributeName="transform" type="translate" values="0 0;{rng.uniform(-10, 10):.1f} '
+              f'{rng.uniform(6, 16):.1f};0 0" dur="{rng.uniform(8, 15):.1f}s" begin="-{rng.uniform(0, 8):.1f}s" '
+              f'repeatCount="indefinite"/><animate attributeName="opacity" values="{o:.2f};.05;{o:.2f}" '
+              f'dur="{rng.uniform(4, 8):.1f}s" begin="-{rng.uniform(0, 4):.1f}s" repeatCount="indefinite"/></circle>')
+
     status = CONFIG.get("status")
     if status:
-        c.add(f'<circle cx="{x + 4}" cy="60" r="4" fill="{t["ink"]}"/>')
-        c.text(x + 18, 65, 12, status.upper(), t["muted"], spacing=110)
-    size = 104
-    while text_w(d["name"], size, "serif") > 420 and size > 44:
-        size -= 4
-    c.text(x - 4, 168, size, d["name"], t["ink"], face="serif")
-    for i, line in enumerate(wrap(d["bio"].split(), 18, 420)[:3]):
-        c.text(x, 214 + i * 27, 18, " ".join(line), t["muted"])
+        c.add(f'<circle cx="{W - 40}" cy="{h - 22}" r="3" fill="{LIME}"/>')
+        c.text(W - 50, h - 18, 10.5, status.lower(), "#e9dcf5", anchor="end", spacing=60)
+
+    c.add(f'</g><rect x=".5" y=".5" width="{W - 1}" height="{h - 1}" rx="20" fill="none" '
+          'stroke="#8a6cf5" stroke-opacity=".25"/>')
     return c.render()
+
+
+# The sections sit on panels cut from the same night desk as the header, in both themes.
+PANEL = {"bg": ["#1b1236", "#140d29"], "edge": "#7d66e0", "grid": "#b9a6f7", "lamp": "#c9a8ff",
+         "plate": "#0e0919", "plate_edge": "#3a2d63", "ink": "#f3ecfa", "muted": "#a89cc4",
+         "chip": "#120c22", "chip_edge": "#33285a", "rule": "#ffffff",
+         "bars": ["#efcdff", "#d28eff", "#a368d4", "#7a4fc0", "#4f3a8c"]}
+PAD = 30
+
+
+def panel(c, w, h, round_l=True, round_r=True, rx=20, lamp=True):
+    """A panel of the night desk: deep violet, a faint 1 cm grid, lamp light in the top-left corner.
+    Unrounded sides run past the edge so neighbouring tiles join into one panel."""
+    P = PANEL
+    c.defs["pbg"] = ('<linearGradient id="pbg" x1="0" y1="0" x2="0" y2="1">'
+                     f'<stop offset="0" stop-color="{P["bg"][0]}"/><stop offset="1" stop-color="{P["bg"][1]}"/></linearGradient>')
+    c.defs["pgrid"] = ('<pattern id="pgrid" width="24" height="24" patternUnits="userSpaceOnUse">'
+                       f'<path d="M24 0H0V24" fill="none" stroke="{P["grid"]}" stroke-width=".6" opacity=".06"/></pattern>')
+    c.defs["plamp"] = ('<radialGradient id="plamp" cx="0" cy="0" r="1">'
+                       f'<stop offset="0" stop-color="{P["lamp"]}" stop-opacity=".13"/>'
+                       f'<stop offset="1" stop-color="{P["lamp"]}" stop-opacity="0"/></radialGradient>')
+    x0 = .5 if round_l else -rx - 2
+    x1 = w - .5 if round_r else w + rx + 2
+    box = f'x="{x0}" y=".5" width="{x1 - x0}" height="{h - 1}" rx="{rx}"'
+    c.add(f'<rect {box} fill="url(#pbg)"/><rect {box} fill="url(#pgrid)"/>')
+    if lamp:
+        c.add(f'<ellipse cx="0" cy="0" rx="{min(w, 520)}" ry="{h * 1.1:.0f}" fill="url(#plamp)"/>')
+    c.add(f'<rect {box} fill="none" stroke="{P["edge"]}" stroke-opacity=".28"/>')
+
+
+def plate(c, x, y, title):
+    """A nameplate like the one under each diorama: straight, dark, lowercase."""
+    P, size = PANEL, 12.5
+    w, h = text_w(title, size, spacing=30) + 22, 24
+    c.add(f'<rect x="{x}" y="{y}" width="{w:.1f}" height="{h}" rx="3" fill="{P["plate"]}" stroke="{P["plate_edge"]}"/>')
+    c.text(x + 11, y + 16.3, size, title, P["ink"], spacing=30, bold=10)
+    return w
 
 
 def stack(d, theme):
-    lines = wrap(d["frameworks"], 17, W - 8, joiner="  ·  ")
-    langs = d["language_share"]
-    h = 46 + (70 if langs else 0) + 32 * len(lines) + 12
-    c = Canvas(h, "Stack. " + ", ".join(f"{n} {p}%" for n, p in langs) + ". " + ", ".join(d["frameworks"]), theme)
-    t = c.t
-    c.label(0, 30, "Stack")
-    y = 46
+    """Language share as a slim lilac bar with a legend, then the frameworks as neat label chips."""
+    P = PANEL
+    langs, frames = d["language_share"], d["frameworks"]
+    L = W - 2 * PAD
+    size, gap, ch = 13, 8, 28
+    rows, row, x = [], [], 0
+    for name in frames:
+        cw = text_w(name, size) + 24
+        if row and x + cw > L:
+            rows.append(row)
+            row, x = [], 0
+        row.append((name, cw))
+        x += cw + gap
+    if row:
+        rows.append(row)
+    h = 70 + (72 if langs else 0) + (ch + 9) * len(rows) + 22
+    c = Canvas(h, "Stack. " + ", ".join(f"{n} {p}%" for n, p in langs) + ". " + ", ".join(frames), theme)
+    panel(c, W, h)
+    plate(c, PAD, 24, "stack")
+    y = 70
     if langs:
-        # one bar, split by share of code; darkest is the most used
-        x = 0
+        n = len(langs)
+        col = lambda i: P["bars"][round(i * (len(P["bars"]) - 1) / max(1, n - 1))]
+        x = PAD
         for i, (name, pct) in enumerate(langs):
-            shade = grey(t["ink"], t["faint"], i / max(1, len(langs) - 1))
-            w = max(6, (W - 3 * (len(langs) - 1)) * pct / 100)
-            c.add(f'<rect x="{x:.1f}" y="{y + 6}" width="{w:.1f}" height="8" rx="2" fill="{shade}"/>')
-            x += w + 3
-        x = 0
+            w = max(3, L * pct / 100 - 3)
+            c.add(f'<rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="8" rx="4" fill="{col(i)}"/>')
+            x += L * pct / 100
+        x = PAD
         for i, (name, pct) in enumerate(langs):
-            shade = grey(t["ink"], t["faint"], i / max(1, len(langs) - 1))
-            c.add(f'<rect x="{x:.1f}" y="{y + 31}" width="9" height="9" rx="2" fill="{shade}"/>')
-            x += 16 + c.text(x + 16, y + 40, 14, name, t["ink"])
-            x += 6 + c.text(x + 6, y + 40, 14, f"{pct}%", t["muted"]) + 30
-        y += 70
-    for i, line in enumerate(lines):
-        x = 0
-        for j, item in enumerate(line):
-            if j:
-                x += c.text(x, y + 22 + i * 32, 17, "  ·  ", t["muted"])
-            x += c.text(x, y + 22 + i * 32, 17, item, t["ink"])
+            c.add(f'<circle cx="{x + 4}" cy="{y + 33}" r="3.5" fill="{col(i)}"/>')
+            x += 14 + c.text(x + 14, y + 38, 13.5, name, P["ink"])
+            x += 6 + c.text(x + 6, y + 38, 13.5, f"{pct}%", P["muted"]) + 28
+        y += 72
+    for i, row in enumerate(rows):
+        x = PAD
+        for name, cw in row:
+            yy = y + i * (ch + 9)
+            c.add(f'<rect x="{x + .5:.1f}" y="{yy + .5}" width="{cw - 1:.1f}" height="{ch - 1}" rx="4" '
+                  f'fill="{P["chip"]}" stroke="{P["chip_edge"]}"/>')
+            c.text(x + 12, yy + 18.5, size, name, P["ink"])
+            x += cw + gap
     return c.render()
 
 
-def link_w(text):
-    return round(text_w(text, 24, "italic") + 34)
-
-
-def link(text, theme):
-    c = Canvas(72, text, theme, link_w(text))
-    x = c.text(0, 52, 24, text, c.t["ink"], face="italic")
-    c.text(x + 8, 51, 17, "↗", c.t["muted"])
-    return c.render()
-
-
-def heading(title, theme):
-    c = Canvas(52, title, theme)
-    c.label(0, 30, title)
-    return c.render()
-
-
-def figure(number, what, linked, theme):
-    c = Canvas(90, f"{number} {what}", theme, W // 4)
-    x = c.text(-2, 44, 52, number, c.t["ink"], face="serif")
+def figure(number, what, linked, theme, i=0, n=4):
+    """One summary figure. The four join into a single panel; the first carries the nameplate."""
+    P = PANEL
+    h, w = 150, W // 4
+    c = Canvas(h, f"{number} {what}", theme, w)
+    panel(c, w, h, round_l=i == 0, round_r=i == n - 1, lamp=i == 0)
+    if i == 0:
+        plate(c, PAD, 24, "summary")
+    else:
+        c.add(f'<rect x="0" y="78" width="1" height="46" fill="{P["rule"]}" opacity=".08"/>')
+    x = PAD if i == 0 else 24
+    nx = c.text(x - 1, 112, 38, number, P["ink"], bold=22)
     if linked:
-        c.text(x + 6, 22, 15, "↗", c.t["muted"])
-    c.text(0, 68, 12.5, what, c.t["muted"])
+        c.text(x + nx + 6, 92, 13, "↗", P["muted"])
+    c.text(x, 134, 12.5, what, P["muted"])
+    return c.render()
+
+
+def where(url):
+    """The address as a reader would say it: no scheme, no www, no trailing slash."""
+    return re.sub(r"^https?://(www\.)?", "", url).rstrip("/")
+
+
+def link(text, url, theme, i=0, n=1):
+    """A panel of the same desk: the address as a caption, the name, and a lilac arrow button.
+    The cards share one row edge to edge, with a small gap between neighbours."""
+    P, gap = PANEL, 5
+    full, h = W // n, 76
+    x0 = gap if i > 0 else 0
+    w = full - x0 - (gap if i < n - 1 else 0)
+    c = Canvas(h, text, theme, full)
+    c.add(f'<g transform="translate({x0} 0)">')
+    panel(c, w, h, rx=16)
+    c.text(PAD, 31, 11, where(url), P["muted"], spacing=20)
+    c.text(PAD, 55, 17, text, P["ink"], bold=16)
+    cx = w - 40
+    c.add(f'<circle cx="{cx}" cy="{h / 2}" r="17" fill="#efcdff"/>')
+    c.text(cx, h / 2 + 5.5, 15, "↗", "#2a1450", anchor="middle", bold=14)
+    c.add("</g>")
     return c.render()
 
 
@@ -385,24 +495,28 @@ def build(user):
         return (f'<picture><source media="(prefers-color-scheme: dark)" srcset="assets/{name}-dark.svg">'
                 f'<img src="assets/{name}-light.svg" width="{width}" alt="{html.escape(alt, quote=True)}"></picture>')
 
+    # the header is the same scene in both themes (and carries the recorded loop), so it is written once
+    (ASSETS / "header.svg").write_text(header(d, "dark"), encoding="utf-8", newline="\n")
     out = ["<!-- Generated by scripts/build.py. Change config.json or the script, not this file. -->", "",
-           picture("header", lambda th: header(d, th), f'{d["name"]}. {d["bio"]}'), ""]
+           f'<img src="assets/header.svg" width="100%" alt="{html.escape(d["name"] + ". " + d["bio"], quote=True)}">', ""]
 
     if d["language_share"] or d["frameworks"]:
         alt = ", ".join([f"{n} {p}%" for n, p in d["language_share"]] + d["frameworks"])
         out += [picture("stack", lambda th: stack(d, th), "Stack: " + alt), ""]
     row = []
-    for number, what, url in figures(d):
-        image = picture("figure-" + slug(what), lambda th: figure(number, what, url, th), f"{number} {what}", "25%")
+    figs = figures(d)
+    for i, (number, what, url) in enumerate(figs):
+        image = picture("figure-" + slug(what), lambda th: figure(number, what, url, th, i, len(figs)),
+                        f"{number} {what}", f"{100 // len(figs)}%")
         row.append(f'<a href="{html.escape(url, quote=True)}">{image}</a>' if url else image)
     # one line, no gaps: whitespace between the images would push the fourth onto a new row
-    out += [picture("summary", lambda th: heading("Summary", th), "Summary"), "<p>" + "".join(row) + "</p>", ""]
+    out += ["<p>" + "".join(row) + "</p>", ""]
     if d["links"]:
-        out.append('<p align="center">')
-        for text, url in d["links"]:
-            out.append(f'<a href="{html.escape(url, quote=True)}">'
-                       f'{picture("link-" + slug(text), lambda th: link(text, th), text, link_w(text))}</a>')
-        out += ["</p>", ""]
+        n, cells = len(d["links"]), []
+        for i, (text, url) in enumerate(d["links"]):
+            cells.append(f'<a href="{html.escape(url, quote=True)}">'
+                         f'{picture("link-" + slug(text), lambda th: link(text, url, th, i, n), text, f"{100 // n}%")}</a>')
+        out += ["<p>" + "".join(cells) + "</p>", ""]
     (ROOT / "README.md").write_text("\n".join(out), encoding="utf-8", newline="\n")
     print(f'Built README for {d["login"]}: {d["contributions"]} contributions, '
           f'languages {d["language_share"]}, frameworks {d["frameworks"]}')
